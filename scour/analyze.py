@@ -33,9 +33,10 @@ SUSPICIOUS_LINTS = {
 }
 
 
-def run(cmd, cwd=None, timeout=900):
+def run(cmd, cwd=None, timeout=900, env=None):
     try:
-        return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
+                              timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         return None
 
@@ -206,11 +207,25 @@ def parse_clippy(stdout):
     return findings
 
 
+def rust_isolated_env(path, base_env=None):
+    """Env that confines cargo's caches and build output to the clone at `path`.
+
+    By default cargo downloads the registry/git dependency caches into the
+    shared CARGO_HOME (~/.cargo) and they are never cleaned, so they grow
+    without bound across every repo a scan touches and can fill the disk. By
+    pinning CARGO_HOME and CARGO_TARGET_DIR under the throwaway clone, they are
+    removed together with it in cleanup(). Pure/testable."""
+    env = dict(os.environ if base_env is None else base_env)
+    env["CARGO_HOME"] = os.path.join(path, ".scour-cargo")
+    env["CARGO_TARGET_DIR"] = os.path.join(path, ".scour-target")
+    return env
+
+
 def analyze_rust(path):
     """Run clippy in `path` and parse. Returns high-signal findings."""
     r = run(["cargo", "clippy", "--message-format=json", "--quiet",
              "--", "-W", "clippy::correctness", "-W", "clippy::suspicious"],
-            cwd=path, timeout=1200)
+            cwd=path, timeout=1200, env=rust_isolated_env(path))
     if r is None:
         return []
     return parse_clippy(r.stdout)
