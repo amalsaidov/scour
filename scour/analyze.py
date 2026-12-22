@@ -1,9 +1,12 @@
 """Deterministic analysis: clone, detect language, run static analyzers, parse high-signal findings. No LLM."""
 import json
 import os
+import re
 import subprocess
 import tempfile
 from pathlib import Path
+
+from .detectors import format_mismatch
 
 # clippy "correctness" group (deny-by-default): these flag genuine bugs, not style.
 CORRECTNESS_LINTS = {
@@ -266,8 +269,65 @@ def analyze_go(path):
     return parse_go_vet(r.stderr)
 
 
+# --------------------------------------------------------------------------- #
+# Format/log arg-count mismatch (bugminer:format-arg-mismatch).                 #
+# A source-literal detector (go/java/py) run alongside the native analyzers.    #
+# Findings located in test trees are the dominant false-positive source for     #
+# this rule (conformance suites deliberately feed malformed format strings to a  #
+# formatter), and are rarely worth a PR, so we skip test paths for it. The       #
+# detector itself suppresses the other known legitimate shapes (slf4j trailing   #
+# Throwable, %%/%n, positional reuse, Python splat, escaped braces, comments).   #
+# --------------------------------------------------------------------------- #
+_FMT_EXTS = (".go", ".java", ".py")
+_SKIP_DIRS = {".git", "node_modules", "vendor", "target", "build", "dist",
+              "testdata", "test", "tests", "testing", "__tests__",
+              "fixtures", "fixture"}
+_TEST_FILE_RE = re.compile(
+    r"(?:Test|Tests|TestCase|IT)\.java$|_test\.go$|(?:^|/)test_[^/]*\.py$|_test\.py$")
+_TEST_SEG_RE = re.compile(
+    r"(?:^|/)(?:tests?|testing|__tests__|testdata|fixtures?)(?:/|$)", re.IGNORECASE)
+
+
+def _is_format_test_path(rel):
+    """True when `rel` lives in a test tree or is a language test file."""
+    rel = rel.replace("\\", "/")
+    return bool(_TEST_SEG_RE.search(rel) or _TEST_FILE_RE.search(rel))
+
+
+def analyze_formats(path):
+    """Walk a cloned repo and run the format-arg-mismatch detector.
+
+    Skips VCS/dependency/build dirs and test trees (the rule's dominant FP
+    source). Returns scour-shaped finding dicts with paths relative to `path`.
+    """
+    findings = []
+    root = Path(path)
+    for dirpath, dirnames, filenames in os.walk(path):
+        dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS
+                       and not d.startswith(".")]
+        for fn in filenames:
+            if not fn.endswith(_FMT_EXTS):
+                continue
+            full = os.path.join(dirpath, fn)
+            rel = os.path.relpath(full, path)
+            if _is_format_test_path(rel):
+                continue
+            try:
+                with open(full, "r", encoding="utf-8", errors="replace") as fh:
+                    src = fh.read()
+            except OSError:
+                continue
+            for f in format_mismatch.scan(src, rel):
+                findings.append(f)
+    return findings
+
+
 def analyze_repo(full_name):
-    """Clone + analyze. Always returns (commit_sha, findings, lang, error, tmp)."""
+    """Clone + analyze. Always returns (commit_sha, findings, lang, error, tmp).
+
+    Runs the native style analyzer for the detected language AND the
+    format-arg-mismatch detector (go/java/py), so one clone yields both.
+    """
     tmp = tempfile.mkdtemp(prefix="scour-")
     dest = os.path.join(tmp, "repo")
     if not shallow_clone(full_name, dest):
@@ -277,13 +337,16 @@ def analyze_repo(full_name):
     if r and r.returncode == 0:
         sha = r.stdout.strip()
     lang = detect_lang(dest)
+    native = []
     if lang == "rust":
-        findings = analyze_rust(_module_dir(dest, "Cargo.toml"))
+        native = analyze_rust(_module_dir(dest, "Cargo.toml"))
     elif lang == "go":
-        findings = analyze_go(_module_dir(dest, "go.mod"))
+        native = analyze_go(_module_dir(dest, "go.mod"))
     elif lang == "java":
-        findings = analyze_java(dest)
-    else:
+        native = analyze_java(dest)
+    fmt_findings = analyze_formats(dest)
+    findings = native + fmt_findings
+    if not findings and lang not in ("rust", "go", "java"):
         return sha, [], lang, "unsupported-lang", tmp
     return sha, findings, lang, None, tmp
 
