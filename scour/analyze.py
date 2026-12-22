@@ -1,6 +1,7 @@
 """Deterministic analysis: clone, detect language, run static analyzers, parse high-signal findings. No LLM."""
 import json
 import os
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -266,8 +267,118 @@ def analyze_go(path):
     return parse_go_vet(r.stderr)
 
 
+# --------------------------------------------------------------------------- #
+# bugminer adapter — deterministic correctness-bug detectors (go / java / py). #
+# Run alongside scour's native style analyzers so one clone yields both.       #
+# --------------------------------------------------------------------------- #
+# bugminer severity (string) -> scour severity (int; higher = more likely bug).
+BUGMINER_SEVERITY = {"high": 9, "medium": 7, "low": 5}
+
+
+def map_bugminer_findings(items):
+    """Map bugminer Finding objects to scour-shaped finding dicts. Pure/testable.
+
+    Each item needs `.file .line .pattern .severity .evidence .why`.
+    Emits category='correctness', rule='bugminer:<detector>', mapped severity.
+    """
+    out = []
+    for f in items:
+        out.append({
+            "file": getattr(f, "file", "") or "",
+            "line": getattr(f, "line", 0) or 0,
+            "rule": f"bugminer:{getattr(f, 'pattern', 'unknown')}",
+            "category": "correctness",
+            "severity": BUGMINER_SEVERITY.get(getattr(f, "severity", ""), 6),
+            "message": (getattr(f, "why", "") or getattr(f, "evidence", "")
+                        or "").strip(),
+        })
+    return out
+
+
+def analyze_bugminer(path):
+    """Run bugminer's correctness detectors over a cloned repo.
+
+    bugminer is a sibling stdlib tool (~/bugminer); we import its engine
+    in-process. If it is unavailable or errors, we degrade to [] so scour's
+    native analyzers are never affected.
+    """
+    try:
+        import sys
+        bm = str(Path.home() / "bugminer")
+        if bm not in sys.path:
+            sys.path.insert(0, bm)
+        from bugminer.engine import scan_path
+    except Exception:
+        return []
+    try:
+        return map_bugminer_findings(scan_path(path))
+    except Exception:
+        return []
+
+
+def _dedup_findings(findings):
+    """Drop exact (file, line, rule) duplicates while preserving order."""
+    seen, out = set(), []
+    for f in findings:
+        key = (f.get("file"), f.get("line"), f.get("rule"))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(f)
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# Test-source filter. Findings located in test trees are the dominant false-   #
+# positive source for the heuristic (bugminer:*) and PMD (pmd:*) families:      #
+# e.g. equals(null) contract tests, == identity checks in test fixtures. They  #
+# are also rarely worth a PR. Native clippy/go-vet (genuine compiler/vet        #
+# diagnostics) are kept even in tests. Pure + unit-testable.                    #
+# --------------------------------------------------------------------------- #
+_TEST_PATH_RE = re.compile(r"(^|/)(tests?|testing|__tests__|testdata|fixtures?)(/|$)",
+                           re.IGNORECASE)
+_NOISY_RULE_PREFIXES = ("pmd:", "bugminer:")
+
+
+def is_test_path(file):
+    """True when the path lives under a test source tree or is a test file.
+
+    Matches a ``test``/``tests`` path segment (``src/test/``, ``/tests/``…),
+    and language test-file conventions (``*Test.java``/``*Tests.java``,
+    ``*_test.go``, ``test_*.py``/``*_test.py``). Does not match look-alikes
+    such as ``/latest/`` or ``contest`` (the segment must equal ``test``).
+    """
+    f = (file or "").replace("\\", "/")
+    if _TEST_PATH_RE.search(f):
+        return True
+    base = f.rsplit("/", 1)[-1]
+    if base.endswith(("Test.java", "Tests.java", "TestCase.java", "IT.java")):
+        return True
+    if base.endswith("_test.go"):
+        return True
+    if base.endswith("_test.py") or (base.startswith("test_") and base.endswith(".py")):
+        return True
+    return False
+
+
+def drop_test_findings(findings):
+    """Remove test-located findings for the FP-prone rule families (pmd:*,
+    bugminer:*). Keeps native clippy/go-vet findings untouched. Pure."""
+    out = []
+    for f in findings:
+        if f.get("rule", "").startswith(_NOISY_RULE_PREFIXES) \
+                and is_test_path(f.get("file", "")):
+            continue
+        out.append(f)
+    return out
+
+
 def analyze_repo(full_name):
-    """Clone + analyze. Always returns (commit_sha, findings, lang, error, tmp)."""
+    """Clone + analyze. Always returns (commit_sha, findings, lang, error, tmp).
+
+    Runs the native style analyzer for the detected language AND bugminer's
+    correctness detectors, so one clone produces both finding kinds.
+    """
     tmp = tempfile.mkdtemp(prefix="scour-")
     dest = os.path.join(tmp, "repo")
     if not shallow_clone(full_name, dest):
@@ -277,13 +388,18 @@ def analyze_repo(full_name):
     if r and r.returncode == 0:
         sha = r.stdout.strip()
     lang = detect_lang(dest)
+    native = []
     if lang == "rust":
-        findings = analyze_rust(_module_dir(dest, "Cargo.toml"))
+        native = analyze_rust(_module_dir(dest, "Cargo.toml"))
     elif lang == "go":
-        findings = analyze_go(_module_dir(dest, "go.mod"))
+        native = analyze_go(_module_dir(dest, "go.mod"))
     elif lang == "java":
-        findings = analyze_java(dest)
-    else:
+        native = analyze_java(dest)
+    # bugminer runs on ANY clone (go/java/python), regardless of detected lang.
+    correctness = analyze_bugminer(dest)
+    findings = drop_test_findings(_dedup_findings(native + correctness))
+    if not findings and lang not in ("rust", "go", "java"):
+        # nothing native-supported and bugminer found nothing
         return sha, [], lang, "unsupported-lang", tmp
     return sha, findings, lang, None, tmp
 
